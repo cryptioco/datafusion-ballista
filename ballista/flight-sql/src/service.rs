@@ -46,7 +46,7 @@ use ballista_core::error::BallistaError;
 use ballista_core::flight_proxy_service::BallistaFlightProxyService;
 use ballista_core::planner::scans_only_information_schema;
 use ballista_core::serde::protobuf;
-use ballista_core::serde::protobuf::PartitionLocation;
+use ballista_core::serde::protobuf::{PartitionLocation, PartitionStats};
 use ballista_core::serde::scheduler::{Action as BallistaAction, ShuffleFileKind};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::logical_expr::{DdlStatement, LogicalPlan, Statement};
@@ -69,9 +69,15 @@ use crate::ticket::StatementHandle;
 /// state. Configure an [`Authenticator`] to get a session per connection.
 pub const ANONYMOUS_SESSION: &str = "flight-sql-anonymous";
 
-/// How long a session, prepared statement, or unredeemed local result may sit
-/// idle before it is discarded.
-const DEFAULT_TTL: Duration = Duration::from_secs(30 * 60);
+/// Request header that selects how a client fetches a query's results.
+pub const RESULT_FETCH_HEADER: &str = "x-ballista-result-fetch";
+
+/// Value of [`RESULT_FETCH_HEADER`] that asks for endpoints on the executors.
+pub const RESULT_FETCH_DIRECT: &str = "direct";
+
+/// Default idle time after which a session, prepared statement, or unredeemed
+/// local result is discarded.
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// How often expired handles are swept.
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
@@ -86,12 +92,14 @@ type DoGetStream =
 /// `FlightEndpoint` per output partition. `DoGet` on those tickets is proxied
 /// to the executor holding the partition, so clients never need to reach
 /// executors themselves, which keeps the frontend usable behind NAT, Docker,
-/// and Kubernetes.
+/// and Kubernetes. [`with_direct_fetch`](Self::with_direct_fetch) lets clients
+/// that can reach the executors skip the proxy.
 pub struct BallistaFlightSqlService<B: QueryBackend> {
     backend: Arc<B>,
     proxy: BallistaFlightProxyService,
     auth: Arc<dyn Authenticator>,
     store: Arc<SessionStore>,
+    direct_fetch: bool,
     /// Starts the task that expires idle sessions. It is started on the first
     /// request rather than in [`new`](Self::new), so the service can be built
     /// outside a Tokio runtime.
@@ -111,7 +119,8 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
             backend,
             proxy,
             auth: Arc::new(AnonymousAuthenticator),
-            store: Arc::new(SessionStore::new(DEFAULT_TTL)),
+            store: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
+            direct_fetch: false,
             reaper: Once::new(),
             sql_info: metadata::sql_info(),
             xdbc_info: metadata::xdbc_type_info(),
@@ -141,6 +150,28 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
     pub fn with_authenticator(mut self, auth: Arc<dyn Authenticator>) -> Self {
         self.auth = auth;
         self
+    }
+
+    /// Sets how long a session may sit idle. Call it before serving requests.
+    pub fn with_session_ttl(mut self, ttl: Duration) -> Self {
+        self.store = Arc::new(SessionStore::new(ttl));
+        self
+    }
+
+    /// Lets clients that send [`RESULT_FETCH_HEADER`] fetch from executors.
+    pub fn with_direct_fetch(mut self, enable: bool) -> Self {
+        self.direct_fetch = enable;
+        self
+    }
+
+    fn wants_direct_fetch(&self, metadata: &MetadataMap) -> bool {
+        self.direct_fetch
+            && metadata
+                .get(RESULT_FETCH_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    value.trim().eq_ignore_ascii_case(RESULT_FETCH_DIRECT)
+                })
     }
 
     /// True when the service will accept unauthenticated clients, which the
@@ -212,6 +243,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
     async fn flight_info_for(
         &self,
         session_id: &str,
+        direct: bool,
         ctx: Arc<SessionContext>,
         plan: LogicalPlan,
         descriptor: FlightDescriptor,
@@ -223,6 +255,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
             }
             Disposition::RunOnScheduler => {
                 let (schema, batches) = execute_locally(&ctx, plan).await?;
+                let rows = batches.iter().map(|batch| batch.num_rows() as i64).sum();
                 let handle = Uuid::new_v4().to_string();
                 self.store.insert_result(
                     handle.clone(),
@@ -234,7 +267,8 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
                 );
 
                 let endpoint = Self::endpoint(StatementHandle::Local(handle));
-                return build_flight_info(&schema, vec![endpoint], descriptor);
+                return build_flight_info(&schema, vec![endpoint], descriptor)
+                    .map(|info| info.with_total_records(rows));
             }
             Disposition::Distribute => {}
         }
@@ -261,10 +295,23 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
             );
         }
 
+        let total_records = total(&result.partitions, |stats| stats.num_rows);
+        let total_bytes = total(&result.partitions, |stats| stats.num_bytes);
         let endpoints = result
             .partitions
             .into_iter()
-            .map(|location| partition_handle(location).map(Self::endpoint))
+            .map(|location| {
+                let mut endpoint = if direct {
+                    direct_endpoint(location, self.proxy.use_tls())?
+                } else {
+                    Self::endpoint(StatementHandle::Partition(partition_ticket(
+                        location,
+                    )?))
+                };
+                endpoint.expiration_time =
+                    result.expires_at.map(prost_types::Timestamp::from);
+                Ok::<_, BallistaError>(endpoint)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| Status::internal(format!("invalid partition location: {e}")))?;
 
@@ -274,7 +321,10 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
             endpoints.len()
         );
 
-        build_flight_info(&result.schema, endpoints, descriptor)
+        build_flight_info(&result.schema, endpoints, descriptor).map(|info| {
+            info.with_total_records(total_records)
+                .with_total_bytes(total_bytes)
+        })
     }
 
     /// Builds the endpoint a client redeems for one slice of the result.
@@ -411,11 +461,44 @@ async fn execute_locally(
     Ok((schema, batches))
 }
 
+fn total(partitions: &[PartitionLocation], value: fn(&PartitionStats) -> i64) -> i64 {
+    partitions
+        .iter()
+        .map(|location| {
+            location
+                .partition_stats
+                .as_ref()
+                .map(value)
+                .filter(|value| *value >= 0)
+        })
+        .sum::<Option<i64>>()
+        .unwrap_or(-1)
+}
+
+fn direct_endpoint(
+    location: PartitionLocation,
+    use_tls: bool,
+) -> Result<FlightEndpoint, BallistaError> {
+    let scheme = if use_tls { "grpc+tls" } else { "grpc" };
+    let uri = location
+        .executor_meta
+        .as_ref()
+        .map(|executor| format!("{scheme}://{}:{}", executor.host, executor.port))
+        .ok_or_else(|| {
+            BallistaError::Internal(
+                "partition location has no executor metadata".to_string(),
+            )
+        })?;
+    Ok(FlightEndpoint::new()
+        .with_ticket(Ticket {
+            ticket: partition_ticket(location)?.into(),
+        })
+        .with_location(uri))
+}
+
 /// Turns a shuffle partition into the ticket payload the Flight proxy already
 /// knows how to redeem.
-fn partition_handle(
-    location: PartitionLocation,
-) -> Result<StatementHandle, BallistaError> {
+fn partition_ticket(location: PartitionLocation) -> Result<Vec<u8>, BallistaError> {
     let layout = location.layout();
     let partition_id = location.partition_id.ok_or_else(|| {
         BallistaError::Internal("partition location has no partition id".to_string())
@@ -438,7 +521,7 @@ fn partition_handle(
     };
 
     let encoded: protobuf::Action = action.try_into()?;
-    Ok(StatementHandle::Partition(encoded.encode_to_vec()))
+    Ok(encoded.encode_to_vec())
 }
 
 /// Turns a pipelined job's final-stage partitions into one handle, which
@@ -610,11 +693,19 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         let session_id = self.session_id(request.metadata())?;
         let ctx = self.open_session(&session_id).await?;
         let plan = Self::plan(&ctx, &query.query).await?;
+        let direct = self.wants_direct_fetch(request.metadata());
         let descriptor = request.into_inner();
 
-        self.flight_info_for(&session_id, ctx, plan, descriptor, &job_name(&query.query))
-            .await
-            .map(Response::new)
+        self.flight_info_for(
+            &session_id,
+            direct,
+            ctx,
+            plan,
+            descriptor,
+            &job_name(&query.query),
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn get_flight_info_prepared_statement(
@@ -629,10 +720,12 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         })?;
 
         let ctx = self.open_session(&session_id).await?;
+        let direct = self.wants_direct_fetch(request.metadata());
         let descriptor = request.into_inner();
 
         self.flight_info_for(
             &session_id,
+            direct,
             ctx,
             prepared.plan,
             descriptor,

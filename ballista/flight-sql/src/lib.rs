@@ -27,4 +27,7 @@ mod ticket;
 
 pub use auth::{AnonymousAuthenticator, Authenticator, Identity};
 pub use backend::{PipelinedOutput, QueryBackend, QueryResult};
-pub use service::{ANONYMOUS_SESSION, BallistaFlightSqlService};
+pub use service::{
+    ANONYMOUS_SESSION, BallistaFlightSqlService, DEFAULT_SESSION_TTL,
+    RESULT_FETCH_DIRECT, RESULT_FETCH_HEADER,
+};

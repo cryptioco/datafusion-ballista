@@ -27,7 +27,7 @@
 //! locations into Flight endpoints.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -56,6 +56,8 @@ pub struct QueryResult {
     /// Set for a pipelined job, whose result is read while it runs instead of
     /// from `partitions`.
     pub pipelined: Option<PipelinedOutput>,
+    /// When the shuffle data behind `partitions` is cleaned up, if known.
+    pub expires_at: Option<SystemTime>,
 }
 
 /// Where a running pipelined job serves its result.
@@ -92,7 +94,8 @@ pub trait QueryBackend: Send + Sync + 'static {
     /// reaches a terminal state, or, for a pipelined job, once it is running:
     /// a pipelined job cannot finish until its result has been read.
     ///
-    /// Returns `Err` if the job failed or was cancelled.
+    /// Returns `Err` if the job failed or was cancelled. Dropping the future
+    /// before it resolves should cancel the job.
     ///
     /// Shuffle data left behind by a completed job is not the frontend's to
     /// release: a client may redeem its tickets at any point before they

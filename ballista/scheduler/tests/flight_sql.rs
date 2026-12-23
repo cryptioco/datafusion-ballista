@@ -56,7 +56,15 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Boots a scheduler serving Flight SQL plus one executor, and returns the
 /// scheduler's URL.
 async fn start_cluster() -> Result<String> {
-    let config = SchedulerConfig::default()
+    let (url, _scheduler) = start_scheduler(SchedulerConfig::default()).await?;
+    start_executor(&url).await?;
+    Ok(url)
+}
+
+async fn start_scheduler(
+    config: SchedulerConfig,
+) -> Result<(String, SchedulerServer<LogicalPlanNode, PhysicalPlanNode>)> {
+    let config = config
         .with_scheduler_policy(TaskSchedulingPolicy::PullStaged)
         .with_flight_sql(true);
 
@@ -80,11 +88,19 @@ async fn start_cluster() -> Result<String> {
     // for it.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    tokio::spawn(start_grpc_service_with_listener(listener, scheduler));
+    tokio::spawn(start_grpc_service_with_listener(
+        listener,
+        scheduler.clone(),
+    ));
 
     let url = format!("http://{addr}");
+    connect_with_retry(&url).await?;
 
-    let scheduler_client = connect_with_retry(&url).await?;
+    Ok((url, scheduler))
+}
+
+async fn start_executor(url: &str) -> Result {
+    let scheduler_client = connect_with_retry(url).await?;
     ballista_executor::new_standalone_executor(
         scheduler_client,
         2,
@@ -92,7 +108,7 @@ async fn start_cluster() -> Result<String> {
     )
     .await?;
 
-    Ok(url)
+    Ok(())
 }
 
 /// Boots a scheduler serving Flight SQL whose sessions run pipelined, plus one
@@ -313,6 +329,70 @@ async fn flight_sql_serves_catalog_metadata() -> Result {
     assert_eq!(row_count(&batches), 2);
 
     Ok(())
+}
+
+#[tokio::test]
+async fn direct_fetch_reads_results_from_the_executors() -> Result {
+    let (url, _scheduler) =
+        start_scheduler(SchedulerConfig::default().with_flight_sql_direct_fetch(true))
+            .await?;
+    start_executor(&url).await?;
+    let (mut client, _csv) = client_with_people(&url).await?;
+    client.set_header("x-ballista-result-fetch", "direct");
+
+    let info = client
+        .execute("SELECT id FROM people".to_string(), None)
+        .await?;
+    assert_eq!(info.total_records, 3);
+    assert!(info.total_bytes > 0);
+    assert!(!info.endpoint.is_empty());
+
+    let mut rows = 0;
+    for endpoint in info.endpoint {
+        assert!(endpoint.expiration_time.is_some());
+        let executor = endpoint.location[0].uri.replace("grpc://", "http://");
+        assert_ne!(executor, url);
+        let channel =
+            create_grpc_client_connection(executor, &GrpcClientConfig::default()).await?;
+        let batches: Vec<RecordBatch> = FlightSqlServiceClient::new(channel)
+            .do_get(endpoint.ticket.unwrap())
+            .await?
+            .try_collect()
+            .await?;
+        rows += row_count(&batches);
+    }
+    assert_eq!(rows, 3);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_that_disconnects_cancels_its_query() -> Result {
+    let (url, scheduler) = start_scheduler(SchedulerConfig::default()).await?;
+    let (mut client, _csv) = client_with_people(&url).await?;
+
+    let query = tokio::spawn(async move {
+        client
+            .execute("SELECT id FROM people".to_string(), None)
+            .await
+    });
+    wait_until("the query runs", || scheduler.running_job_number() == 1).await?;
+
+    query.abort();
+    wait_until("the query is cancelled", || {
+        scheduler.active_job_number() == 0
+    })
+    .await
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) -> Result {
+    for _ in 0..200 {
+        if condition() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(BallistaError::General(format!("timed out waiting until {what}")).into())
 }
 
 /// A prepared statement is planned once and executed against the session it

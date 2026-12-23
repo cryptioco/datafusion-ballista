@@ -178,7 +178,9 @@ pub async fn start_grpc_service_with_listener<
         let mut flight_sql = ballista_flight_sql::BallistaFlightSqlService::new(
             scheduler.clone(),
             flight_proxy.clone(),
-        );
+        )
+        .with_direct_fetch(config.flight_sql_direct_fetch)
+        .with_session_ttl(Duration::from_secs(config.flight_sql_session_ttl_seconds));
 
         if let Some(authenticator) = config.override_flight_sql_authenticator.clone() {
             flight_sql = flight_sql.with_authenticator(authenticator);

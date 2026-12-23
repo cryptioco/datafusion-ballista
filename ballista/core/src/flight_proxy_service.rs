@@ -33,6 +33,7 @@ use tonic::{Request, Response, Status, Streaming};
 #[derive(Clone)]
 pub struct BallistaFlightProxyService {
     inner: ServingFlightService<ForwardingBackend>,
+    use_tls: bool,
 }
 
 impl BallistaFlightProxyService {
@@ -52,7 +53,13 @@ impl BallistaFlightProxyService {
                 use_tls,
                 customize_endpoint,
             )),
+            use_tls,
         }
+    }
+
+    /// Whether the proxy dials executors over TLS.
+    pub fn use_tls(&self) -> bool {
+        self.use_tls
     }
 }
 
