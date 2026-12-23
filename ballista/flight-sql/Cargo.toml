@@ -38,6 +38,7 @@ datafusion = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
 prost = { workspace = true }
+prost-types = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 tonic = { workspace = true }
 uuid = { workspace = true }

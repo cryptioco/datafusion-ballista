@@ -28,7 +28,8 @@ Clients send SQL text. The scheduler plans it, distributes execution across the
 cluster, and returns one Flight endpoint per output partition. Results are
 streamed back **through the scheduler**, so clients never need to reach
 executors and the frontend works unchanged behind NAT, Docker, Kubernetes, and
-load balancers.
+load balancers. Clients that can reach the executors can ask to
+[fetch from them directly](#fetching-directly-from-executors) instead.
 
 ## Enabling it
 
@@ -144,6 +145,50 @@ with conn.cursor() as cur:
         ...  # one Arrow RecordBatch at a time
 ```
 
+### Result size and expiry
+
+`FlightInfo` reports the result's `total_records` and `total_bytes` when the
+executors recorded them, and `-1` otherwise. `total_bytes` is the size of the
+stored result, not of the data once decoded. Each endpoint of a distributed
+query also carries an `expiration_time`, after which its data may have been
+cleaned up. It follows from
+`--finished-job-data-clean-up-interval-seconds`, and is not set when that is `0`.
+
+## Fetching directly from executors
+
+Sending results through the scheduler costs an extra network hop and puts all
+result traffic on one process. Start the scheduler with
+`--flight-sql-direct-fetch` (or
+`SchedulerConfig::with_flight_sql_direct_fetch(true)`) to let clients that can
+reach the executors skip it. A client opts in with a header on `GetFlightInfo`:
+
+```text
+x-ballista-result-fetch: direct
+```
+
+Each endpoint then has the executor's address as its location, and a ticket that
+the executor redeems. Any other value, or no header, keeps results going through
+the scheduler, as does sending the header to a scheduler without the option.
+Check whether an endpoint has a location to see which one you got.
+
+With ADBC, set the header on the connection:
+
+```python
+conn = flight_sql.connect(
+    "grpc://localhost:50050",
+    db_kwargs={
+        "adbc.flight.sql.rpc.call_header.x-ballista-result-fetch": "direct",
+    },
+)
+```
+
+- The option is off by default because it gives clients the executors' addresses.
+- The address is the one the executor registered with, so clients must be able to
+  resolve and reach it.
+- Executors do not check the Flight SQL session token.
+- Results the scheduler produces itself, such as DDL and `SHOW TABLES`, and those
+  of pipelined queries always go through the scheduler.
+
 ## Connecting with JDBC
 
 Download the [Arrow Flight SQL JDBC driver] from Maven Central and point your
@@ -208,8 +253,11 @@ front of the scheduler and leave the frontend as-is.
 - A client that completes a handshake gets a **private session**. Tables it
   creates with DDL are visible only to that connection.
 - Clients that do not authenticate share **one anonymous session**.
-- Sessions, prepared statements, and unredeemed result tickets expire after 30
-  minutes idle.
+- Sessions, prepared statements, and unredeemed results held by the scheduler
+  expire after 30 minutes idle. Change this with
+  `--flight-sql-session-ttl-seconds`.
+- A client that disconnects or times out while `GetFlightInfo` is running cancels
+  its query, including while the query is still being planned.
 - Embedders can pre-populate the catalog for every session through the
   scheduler's `SessionBuilder`, so users do not have to re-run
   `CREATE EXTERNAL TABLE` on each connection. See
@@ -226,9 +274,8 @@ These are known gaps, tracked in [#2298]:
 - **No bound parameters.** Prepared statements are supported, but
   `DoPutPreparedStatementQuery` parameter binding is not, so
   `cur.execute(sql, parameters=...)` will fail.
-- **No query cancellation.** A client only holds a query's `FlightInfo` once
-  `GetFlightInfo` has returned, by which point the query has finished. A client
-  that disconnects early leaves its query running to completion.
+- **No explicit query cancellation.** `CancelFlightInfo` is not implemented. A
+  client cancels a running query by dropping its `GetFlightInfo` call.
 - **No write path.** `INSERT`, `UPDATE`, `DELETE`, and `COPY` are rejected with
   a clear error rather than silently executing on the scheduler, including
   when wrapped in `EXPLAIN ANALYZE`. So are `CREATE TABLE AS SELECT` and SQL

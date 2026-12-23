@@ -311,6 +311,23 @@ pub struct Config {
         help = "Serve Arrow Flight SQL on the scheduler port, so JDBC/ODBC/ADBC clients can run SQL against the cluster. Clients are not authenticated unless SchedulerConfig::with_flight_sql_authenticator is set, and even then the port is not secured, so keep it on a trusted network."
     )]
     pub flight_sql: bool,
+    #[cfg(feature = "flight-sql")]
+    /// Let Flight SQL clients fetch results directly from executors.
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Let Flight SQL clients that send the header `x-ballista-result-fetch: direct` fetch results directly from executors. This gives those clients the executors' addresses."
+    )]
+    pub flight_sql_direct_fetch: bool,
+    #[cfg(feature = "flight-sql")]
+    /// Seconds a Flight SQL session may sit idle before it expires.
+    #[arg(
+        long,
+        default_value_t = 1800,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Seconds a Flight SQL session, prepared statement or unredeemed result may sit idle before it expires."
+    )]
+    pub flight_sql_session_ttl_seconds: u64,
     #[cfg(feature = "rest-api")]
     /// Should the rest api be disabled
     #[arg(
@@ -482,6 +499,12 @@ pub struct SchedulerConfig {
     /// Ballista's own clients keep working on the same port.
     #[cfg(feature = "flight-sql")]
     pub flight_sql: bool,
+    /// Whether Flight SQL clients may ask to fetch results from executors.
+    #[cfg(feature = "flight-sql")]
+    pub flight_sql_direct_fetch: bool,
+    /// Seconds a Flight SQL session may sit idle before it expires.
+    #[cfg(feature = "flight-sql")]
+    pub flight_sql_session_ttl_seconds: u64,
     /// Authenticates Arrow Flight SQL handshakes.
     ///
     /// Without one the frontend accepts every client and they share one
@@ -561,6 +584,11 @@ impl Default for SchedulerConfig {
             #[cfg(feature = "flight-sql")]
             flight_sql: false,
             #[cfg(feature = "flight-sql")]
+            flight_sql_direct_fetch: false,
+            #[cfg(feature = "flight-sql")]
+            flight_sql_session_ttl_seconds: ballista_flight_sql::DEFAULT_SESSION_TTL
+                .as_secs(),
+            #[cfg(feature = "flight-sql")]
             override_flight_sql_authenticator: None,
             #[cfg(feature = "rest-api")]
             disable_rest_api: false,
@@ -588,6 +616,13 @@ impl SchedulerConfig {
         if self.scheduler_id.trim().is_empty() {
             return Err(ballista_core::error::BallistaError::Configuration(
                 "scheduler_id must not be empty".to_string(),
+            ));
+        }
+
+        #[cfg(feature = "flight-sql")]
+        if self.flight_sql_session_ttl_seconds == 0 {
+            return Err(ballista_core::error::BallistaError::Configuration(
+                "flight_sql_session_ttl_seconds must be greater than 0".to_string(),
             ));
         }
 
@@ -761,6 +796,20 @@ impl SchedulerConfig {
     #[cfg(feature = "flight-sql")]
     pub fn with_flight_sql(mut self, enable: bool) -> Self {
         self.flight_sql = enable;
+        self
+    }
+
+    /// Sets whether Flight SQL clients may ask to fetch results from executors.
+    #[cfg(feature = "flight-sql")]
+    pub fn with_flight_sql_direct_fetch(mut self, enable: bool) -> Self {
+        self.flight_sql_direct_fetch = enable;
+        self
+    }
+
+    /// Sets how many seconds a Flight SQL session may sit idle.
+    #[cfg(feature = "flight-sql")]
+    pub fn with_flight_sql_session_ttl_seconds(mut self, seconds: u64) -> Self {
+        self.flight_sql_session_ttl_seconds = seconds;
         self
     }
 
@@ -1043,6 +1092,10 @@ impl TryFrom<Config> for SchedulerConfig {
             #[cfg(feature = "flight-sql")]
             flight_sql: opt.flight_sql,
             #[cfg(feature = "flight-sql")]
+            flight_sql_direct_fetch: opt.flight_sql_direct_fetch,
+            #[cfg(feature = "flight-sql")]
+            flight_sql_session_ttl_seconds: opt.flight_sql_session_ttl_seconds,
+            #[cfg(feature = "flight-sql")]
             override_flight_sql_authenticator: None,
             #[cfg(feature = "rest-api")]
             disable_rest_api: opt.disable_rest_api,
@@ -1150,6 +1203,36 @@ mod tests {
         let cfg = SchedulerConfig::default();
 
         uuid::Uuid::parse_str(&cfg.scheduler_id).unwrap();
+    }
+
+    #[cfg(feature = "flight-sql")]
+    #[test]
+    fn validate_rejects_zero_flight_sql_session_ttl() {
+        let cfg = SchedulerConfig::default().with_flight_sql_session_ttl_seconds(0);
+        let err = cfg.validate().unwrap_err();
+
+        assert!(err.to_string().contains("flight_sql_session_ttl_seconds"));
+    }
+
+    #[cfg(all(feature = "build-binary", feature = "flight-sql"))]
+    #[test]
+    fn cli_flight_sql_options() {
+        use clap::Parser;
+        let cfg =
+            SchedulerConfig::try_from(Config::parse_from(["scheduler", "--flight-sql"]))
+                .unwrap();
+        assert!(!cfg.flight_sql_direct_fetch);
+        assert_eq!(cfg.flight_sql_session_ttl_seconds, 1800);
+
+        let cfg = SchedulerConfig::try_from(Config::parse_from([
+            "scheduler",
+            "--flight-sql-direct-fetch",
+            "--flight-sql-session-ttl-seconds",
+            "7200",
+        ]))
+        .unwrap();
+        assert!(cfg.flight_sql_direct_fetch);
+        assert_eq!(cfg.flight_sql_session_ttl_seconds, 7200);
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //! the two meet.
 
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use ballista_core::JobId;
 use ballista_core::error::{BallistaError, Result};
@@ -38,6 +39,39 @@ use crate::scheduler_server::SchedulerServer;
 /// Buffer for the job status stream. Statuses are consumed as fast as they
 /// arrive, so this only has to absorb bursts.
 const STATUS_BUFFER: usize = 16;
+
+struct CancelOnDrop<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> {
+    scheduler: SchedulerServer<T, U>,
+    job_id: JobId,
+    armed: bool,
+}
+
+impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> CancelOnDrop<T, U> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> Drop
+    for CancelOnDrop<T, U>
+{
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let scheduler = self.scheduler.clone();
+        let job_id = self.job_id.clone();
+        runtime.spawn(async move {
+            log::info!("flight-sql: client went away, cancelling job {job_id}");
+            if let Err(e) = scheduler.cancel_job(job_id.clone()).await {
+                log::warn!("flight-sql: failed to cancel job {job_id}: {e}");
+            }
+        });
+    }
+}
 
 #[async_trait::async_trait]
 impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryBackend
@@ -68,6 +102,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryBackend
         let job_id = self
             .submit_job(job_name, ctx.clone(), &plan, Some(subscriber))
             .await?;
+        let mut cancel_on_drop = CancelOnDrop {
+            scheduler: self.clone(),
+            job_id: job_id.clone(),
+            armed: true,
+        };
 
         while let Some(status) = statuses.recv().await {
             match status.status {
@@ -84,6 +123,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryBackend
                     ..
                 })) if !pipelined_output_locations.is_empty() => {
                     let schema = self.result_schema(&job_id, &ctx, &plan).await?;
+                    cancel_on_drop.disarm();
                     return Ok(QueryResult {
                         job_id: job_id.to_string(),
                         schema,
@@ -96,21 +136,34 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryBackend
                                 .ballista_config()
                                 .pipelined_registration_timeout(),
                         }),
+                        expires_at: None,
                     });
                 }
                 Some(job_status::Status::Successful(SuccessfulJob {
                     partition_location,
+                    ended_at,
                     ..
                 })) => {
+                    cancel_on_drop.disarm();
                     let schema = self.result_schema(&job_id, &ctx, &plan).await?;
                     return Ok(QueryResult {
                         job_id: job_id.to_string(),
                         schema,
                         partitions: partition_location,
                         pipelined: None,
+                        expires_at: match self
+                            .state
+                            .config
+                            .finished_job_data_clean_up_interval_seconds
+                        {
+                            0 => None,
+                            seconds => (UNIX_EPOCH + Duration::from_millis(ended_at))
+                                .checked_add(Duration::from_secs(seconds)),
+                        },
                     });
                 }
                 Some(job_status::Status::Failed(failed)) => {
+                    cancel_on_drop.disarm();
                     return Err(BallistaError::General(format!(
                         "job {job_id} failed: {}",
                         failed.error

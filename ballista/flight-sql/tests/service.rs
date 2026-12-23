@@ -26,7 +26,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::client::FlightSqlServiceClient;
@@ -42,7 +42,8 @@ use ballista_core::error::Result;
 use ballista_core::flight_proxy_service::BallistaFlightProxyService;
 use ballista_core::serde::decode_protobuf;
 use ballista_core::serde::protobuf::{
-    ExecutorEndpoint, PartitionId, PartitionLocation, PipelinedPartitionLocation,
+    ExecutorEndpoint, PartitionId, PartitionLocation, PartitionStats,
+    PipelinedPartitionLocation,
 };
 use ballista_core::serde::scheduler::{
     Action as BallistaAction, ShuffleFileKind, ShuffleLayout,
@@ -50,7 +51,7 @@ use ballista_core::serde::scheduler::{
 use ballista_flight_sql::backend::{PipelinedOutput, QueryBackend, QueryResult};
 use ballista_flight_sql::{
     ANONYMOUS_SESSION, AnonymousAuthenticator, Authenticator, BallistaFlightSqlService,
-    Identity,
+    Identity, RESULT_FETCH_HEADER,
 };
 use dashmap::DashMap;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -71,6 +72,8 @@ struct StubBackend {
     executed: DashMap<String, usize>,
     /// Report jobs as pipelined: running, with their final stage's locations.
     pipelined: bool,
+    stats: Option<PartitionStats>,
+    expires_at: Option<SystemTime>,
 }
 
 const JOB_ID: &str = "job-1";
@@ -127,6 +130,7 @@ impl QueryBackend for StubBackend {
                     partitions: pipelined_partitions,
                     registration_timeout: Duration::from_secs(7),
                 }),
+                expires_at: None,
             });
         }
 
@@ -139,7 +143,7 @@ impl QueryBackend for StubBackend {
                     partition_id,
                 }),
                 executor_meta: Some(executor_meta.clone()),
-                partition_stats: None,
+                partition_stats: self.stats,
                 file_id: None,
                 is_sort_shuffle: false,
                 executor_index: 0,
@@ -151,6 +155,7 @@ impl QueryBackend for StubBackend {
             schema: Arc::new(plan.schema().as_arrow().clone()),
             partitions,
             pipelined: None,
+            expires_at: self.expires_at,
         })
     }
 }
@@ -300,6 +305,177 @@ async fn select_produces_one_endpoint_per_partition_with_no_location() {
         (0..PARTITIONS as usize).collect(),
         "each endpoint must name a different partition"
     );
+}
+
+fn descriptor_with_fetch(value: &str) -> Request<FlightDescriptor> {
+    let mut request = descriptor();
+    request
+        .metadata_mut()
+        .insert(RESULT_FETCH_HEADER, value.parse().unwrap());
+    request
+}
+
+#[tokio::test]
+async fn direct_fetch_points_endpoints_at_the_executors() {
+    for (use_tls, uri) in [
+        (false, "grpc://executor-host:50051"),
+        (true, "grpc+tls://executor-host:50051"),
+    ] {
+        let backend = Arc::new(StubBackend::default());
+        register_table(&backend, ANONYMOUS_SESSION).await;
+        let service = BallistaFlightSqlService::new(
+            backend,
+            BallistaFlightProxyService::new(4_194_304, 4_194_304, use_tls, None),
+        )
+        .with_direct_fetch(true);
+
+        let info = service
+            .get_flight_info_statement(
+                statement("SELECT id FROM people"),
+                descriptor_with_fetch(" Direct "),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(info.endpoint.len(), PARTITIONS as usize);
+        for (index, endpoint) in info.endpoint.iter().enumerate() {
+            assert_eq!(endpoint.location.len(), 1);
+            assert_eq!(endpoint.location[0].uri, uri);
+            let action = decode_protobuf(&ticket_for(&info, index).ticket)
+                .expect("the ticket is one an executor can redeem");
+            assert!(matches!(
+                action,
+                BallistaAction::FetchPartition { partition_id, .. } if partition_id == index
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_fetch_applies_to_prepared_statements() {
+    let backend = Arc::new(StubBackend::default());
+    register_table(&backend, ANONYMOUS_SESSION).await;
+    let service = make_service(backend).with_direct_fetch(true);
+
+    let prepared = service
+        .do_action_create_prepared_statement(
+            ActionCreatePreparedStatementRequest {
+                query: "SELECT id FROM people".to_string(),
+                transaction_id: None,
+            },
+            Request::new(Action::default()),
+        )
+        .await
+        .unwrap();
+    let info = service
+        .get_flight_info_prepared_statement(
+            CommandPreparedStatementQuery {
+                prepared_statement_handle: prepared.prepared_statement_handle,
+            },
+            descriptor_with_fetch("direct"),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert!(info.endpoint.iter().all(|e| e.location.len() == 1));
+}
+
+#[tokio::test]
+async fn executor_addresses_need_both_the_option_and_the_header() {
+    for (enabled, request) in [
+        (false, descriptor_with_fetch("direct")),
+        (true, descriptor_with_fetch("proxy")),
+        (true, descriptor()),
+    ] {
+        let backend = Arc::new(StubBackend::default());
+        register_table(&backend, ANONYMOUS_SESSION).await;
+        let service = make_service(backend).with_direct_fetch(enabled);
+
+        let info = service
+            .get_flight_info_statement(statement("SELECT id FROM people"), request)
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(info.endpoint.iter().all(|e| e.location.is_empty()));
+        statement_ticket(&info, 0);
+    }
+}
+
+#[tokio::test]
+async fn direct_fetch_leaves_local_and_pipelined_results_on_the_scheduler() {
+    let backend = Arc::new(StubBackend {
+        pipelined: true,
+        ..Default::default()
+    });
+    register_table(&backend, ANONYMOUS_SESSION).await;
+    let service = make_service(backend).with_direct_fetch(true);
+
+    for sql in ["SELECT id FROM people", "CREATE SCHEMA reporting"] {
+        let info = service
+            .get_flight_info_statement(statement(sql), descriptor_with_fetch("direct"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(info.endpoint.len(), 1, "{sql}");
+        assert!(info.endpoint[0].location.is_empty(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn flight_info_reports_totals_and_expiry() {
+    let expires_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let backend = Arc::new(StubBackend {
+        stats: Some(PartitionStats {
+            num_rows: 5,
+            num_batches: 1,
+            num_bytes: 40,
+        }),
+        expires_at: Some(expires_at),
+        ..Default::default()
+    });
+    register_table(&backend, ANONYMOUS_SESSION).await;
+    let service = make_service(backend).with_direct_fetch(true);
+
+    for request in [descriptor(), descriptor_with_fetch("direct")] {
+        let info = service
+            .get_flight_info_statement(statement("SELECT id FROM people"), request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(info.total_records, 5 * PARTITIONS as i64);
+        assert_eq!(info.total_bytes, 40 * PARTITIONS as i64);
+        for endpoint in &info.endpoint {
+            assert_eq!(endpoint.expiration_time.unwrap().seconds, 1_000);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_statistics_are_reported_as_unknown_totals() {
+    for stats in [
+        None,
+        Some(PartitionStats {
+            num_rows: -1,
+            num_batches: -1,
+            num_bytes: -1,
+        }),
+    ] {
+        let backend = Arc::new(StubBackend {
+            stats,
+            ..Default::default()
+        });
+        register_table(&backend, ANONYMOUS_SESSION).await;
+        let info = make_service(backend)
+            .get_flight_info_statement(statement("SELECT id FROM people"), descriptor())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((info.total_records, info.total_bytes), (-1, -1));
+        assert!(info.endpoint.iter().all(|e| e.expiration_time.is_none()));
+    }
 }
 
 /// A pipelined job's partitions are served through one endpoint, read
