@@ -25,7 +25,7 @@
 //! the tests fail if the wire format changes.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
@@ -51,7 +51,8 @@ use ballista_core::serde::scheduler::{
 use ballista_flight_sql::backend::{PipelinedOutput, QueryBackend, QueryResult};
 use ballista_flight_sql::{
     ANONYMOUS_SESSION, AnonymousAuthenticator, Authenticator, BallistaFlightSqlService,
-    Identity, RESULT_FETCH_HEADER,
+    FlightSqlMetrics, Identity, QueryOutcome, QueryStats, RESULT_FETCH_HEADER,
+    SessionRejection,
 };
 use dashmap::DashMap;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -70,6 +71,8 @@ use tonic::{Code, Request, Status};
 struct StubBackend {
     sessions: DashMap<String, Arc<SessionContext>>,
     executed: DashMap<String, usize>,
+    /// Never finish a job.
+    hangs: bool,
     /// Report jobs as pipelined: running, with their final stage's locations.
     pipelined: bool,
     stats: Option<PartitionStats>,
@@ -103,6 +106,9 @@ impl QueryBackend for StubBackend {
         plan: LogicalPlan,
     ) -> Result<QueryResult> {
         *self.executed.entry(JOB_ID.to_string()).or_insert(0) += 1;
+        if self.hangs {
+            std::future::pending::<()>().await;
+        }
 
         let executor_meta = ExecutorEndpoint {
             id: "executor-1".to_string(),
@@ -923,4 +929,260 @@ async fn sessions_are_isolated_per_token() {
         )
         .await
         .expect("bob's close did not remove alice's statement");
+}
+
+#[derive(Default)]
+struct RecordingMetrics {
+    opened: Mutex<usize>,
+    closed: Mutex<usize>,
+    rejections: Mutex<Vec<SessionRejection>>,
+    queries: Mutex<Vec<QueryStats>>,
+}
+
+impl FlightSqlMetrics for RecordingMetrics {
+    fn session_opened(&self) {
+        *self.opened.lock().unwrap() += 1;
+    }
+
+    fn session_closed(&self) {
+        *self.closed.lock().unwrap() += 1;
+    }
+
+    fn session_rejected(&self, reason: SessionRejection) {
+        self.rejections.lock().unwrap().push(reason);
+    }
+
+    fn query_finished(&self, query: &QueryStats) {
+        self.queries.lock().unwrap().push(query.clone());
+    }
+}
+
+#[tokio::test]
+async fn every_query_is_reported_with_its_outcome() {
+    let backend = Arc::new(StubBackend {
+        stats: Some(PartitionStats {
+            num_rows: 5,
+            num_batches: 1,
+            num_bytes: 40,
+        }),
+        ..Default::default()
+    });
+    register_table(&backend, ANONYMOUS_SESSION).await;
+    let metrics = Arc::new(RecordingMetrics::default());
+    let service = make_service(backend)
+        .with_direct_fetch(true)
+        .with_metrics(metrics.clone());
+
+    for (sql, request) in [
+        ("SELECT id FROM people", descriptor_with_fetch("direct")),
+        ("SET datafusion.execution.batch_size = 10", descriptor()),
+        ("SELECT nope FROM people", descriptor()),
+        ("INSERT INTO people VALUES (1, 'a')", descriptor()),
+    ] {
+        let _ = service
+            .get_flight_info_statement(statement(sql), request)
+            .await;
+    }
+
+    let partitions = u64::from(PARTITIONS);
+    let seen: Vec<_> = metrics
+        .queries
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|query| (query.outcome, query.direct, query.rows, query.bytes))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                QueryOutcome::Distributed,
+                true,
+                Some(5 * partitions),
+                Some(40 * partitions)
+            ),
+            (QueryOutcome::Local, false, Some(0), None),
+            (QueryOutcome::Failed, false, None, None),
+            (QueryOutcome::Failed, false, None, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn prepared_statements_are_reported() {
+    let backend = Arc::new(StubBackend::default());
+    register_table(&backend, ANONYMOUS_SESSION).await;
+    let metrics = Arc::new(RecordingMetrics::default());
+    let service = make_service(backend).with_metrics(metrics.clone());
+
+    let prepared = service
+        .do_action_create_prepared_statement(
+            ActionCreatePreparedStatementRequest {
+                query: "SELECT id FROM people".to_string(),
+                transaction_id: None,
+            },
+            Request::new(Action::default()),
+        )
+        .await
+        .unwrap();
+    assert!(metrics.queries.lock().unwrap().is_empty());
+
+    for handle in [prepared.prepared_statement_handle, "gone".into()] {
+        let _ = service
+            .get_flight_info_prepared_statement(
+                CommandPreparedStatementQuery {
+                    prepared_statement_handle: handle,
+                },
+                descriptor(),
+            )
+            .await;
+    }
+
+    let queries = metrics.queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0].outcome, QueryOutcome::Distributed);
+    assert_eq!(queries[0].rows, None, "the stub reports no statistics");
+    assert_eq!(queries[1].outcome, QueryOutcome::Failed);
+}
+
+#[tokio::test]
+async fn an_abandoned_query_is_reported_as_cancelled() {
+    let backend = Arc::new(StubBackend {
+        hangs: true,
+        ..Default::default()
+    });
+    register_table(&backend, ANONYMOUS_SESSION).await;
+    let metrics = Arc::new(RecordingMetrics::default());
+    let service = make_service(backend.clone()).with_metrics(metrics.clone());
+
+    let wait = Duration::from_millis(100);
+    tokio::time::timeout(
+        wait,
+        service
+            .get_flight_info_statement(statement("SELECT id FROM people"), descriptor()),
+    )
+    .await
+    .expect_err("the job never finishes");
+
+    assert_eq!(backend.executed.len(), 1);
+    let queries = metrics.queries.lock().unwrap();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].outcome, QueryOutcome::Cancelled);
+    assert!(queries[0].duration >= wait);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sessions_are_reported_when_opened_rejected_and_expired() {
+    let metrics = Arc::new(RecordingMetrics::default());
+    let service = Arc::new(
+        make_service(Arc::new(StubBackend::default()))
+            .with_authenticator(Arc::new(AcceptAll))
+            .with_session_ttl(Duration::ZERO)
+            .with_metrics(metrics.clone()),
+    );
+    let channel = serve(service.clone()).await;
+
+    handshake(&channel).await;
+    assert_eq!(*metrics.opened.lock().unwrap(), 1);
+
+    for request in [
+        descriptor(),
+        with_token(FlightDescriptor::new_cmd(vec![]), "made-up"),
+    ] {
+        service
+            .get_flight_info_statement(statement("SELECT 1"), request)
+            .await
+            .expect_err("no valid session");
+    }
+    assert_eq!(
+        *metrics.rejections.lock().unwrap(),
+        vec![SessionRejection::Missing, SessionRejection::Unknown]
+    );
+    assert!(
+        metrics.queries.lock().unwrap().is_empty(),
+        "a request without a session is not a query"
+    );
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(*metrics.closed.lock().unwrap(), 1);
+}
+
+struct AcceptAll;
+
+#[async_trait]
+impl Authenticator for AcceptAll {
+    async fn authenticate(
+        &self,
+        _headers: &MetadataMap,
+    ) -> std::result::Result<Identity, Status> {
+        Ok(Identity::user("anyone"))
+    }
+}
+
+#[derive(Default)]
+struct CapturedLogs(Mutex<Vec<(log::Level, String)>>);
+
+impl log::Log for CapturedLogs {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if record.target().starts_with("ballista_flight_sql") {
+            self.0
+                .lock()
+                .unwrap()
+                .push((record.level(), record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGS: LazyLock<CapturedLogs> = LazyLock::new(CapturedLogs::default);
+
+#[tokio::test]
+async fn queries_are_logged_without_their_token_or_sql() {
+    log::set_logger(&*LOGS).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+
+    let backend = Arc::new(StubBackend::default());
+    let service = Arc::new(make_service(backend.clone()));
+    let channel = serve(service.clone()).await;
+    let token = handshake(&channel).await;
+
+    let request = || with_token(FlightDescriptor::new_cmd(vec![]), &token);
+    service
+        .get_flight_info_statement(statement("SELECT 'marker-ok' AS a"), request())
+        .await
+        .unwrap();
+    service
+        .get_flight_info_statement(
+            statement("SELECT missing_column, 'marker-bad'"),
+            request(),
+        )
+        .await
+        .expect_err("the column does not exist");
+
+    let session_id = backend
+        .sessions
+        .iter()
+        .next()
+        .expect("the query opened a session")
+        .key()
+        .clone();
+    let logs = LOGS.0.lock().unwrap();
+    let find = |level, text: &str| {
+        logs.iter().any(|(l, line)| {
+            *l == level && line.contains(text) && line.contains(&session_id)
+        })
+    };
+    assert!(find(log::Level::Info, "job=job-1"), "{logs:?}");
+    assert!(find(log::Level::Warn, "query failed"), "{logs:?}");
+    for secret in [token.as_str(), "marker-ok", "marker-bad"] {
+        assert!(
+            !logs.iter().any(|(_, line)| line.contains(secret)),
+            "{secret} was logged: {logs:?}"
+        );
+    }
 }

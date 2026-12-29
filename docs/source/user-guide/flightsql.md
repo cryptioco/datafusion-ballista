@@ -264,6 +264,35 @@ front of the scheduler and leave the frontend as-is.
   [Extending Ballista components](extending-components.md), and
   [Apache Iceberg](iceberg.md#sql-clients) for mounting Iceberg catalogs.
 
+## Logs and metrics
+
+The frontend logs one line per query at `info`, with the session, job, duration,
+result size and fetch mode, and one line per failed request at `warn`. Set the
+level with `RUST_LOG=ballista_flight_sql=info`. Session tokens are never logged,
+and neither is the query text, although an error message can quote part of it.
+
+A service that mounts `BallistaFlightSqlService` itself can record metrics by
+implementing `ballista_flight_sql::FlightSqlMetrics`. Every method does nothing by
+default, so implement only the ones you need:
+
+```rust
+use ballista_flight_sql::{FlightSqlMetrics, QueryStats};
+
+struct MyMetrics;
+
+impl FlightSqlMetrics for MyMetrics {
+    fn query_finished(&self, query: &QueryStats) {
+        println!("{:?} in {:?}", query.outcome, query.duration);
+    }
+}
+
+let service = BallistaFlightSqlService::new(scheduler, proxy)
+    .with_metrics(Arc::new(MyMetrics));
+```
+
+The calls are made while serving requests, so they must not block. The duration
+covers planning the query and running it, not fetching the result.
+
 ## Limitations
 
 These are known gaps, tracked in [#2298]:
