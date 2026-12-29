@@ -60,6 +60,9 @@ use uuid::Uuid;
 use crate::auth::{AnonymousAuthenticator, Authenticator};
 use crate::backend::{PipelinedOutput, QueryBackend};
 use crate::metadata;
+use crate::metrics::{
+    FlightSqlMetrics, NoopMetrics, QueryGuard, SessionRejection, log_failure,
+};
 use crate::session::{LocalResult, Prepared, SessionStore};
 use crate::ticket::StatementHandle;
 
@@ -98,6 +101,7 @@ pub struct BallistaFlightSqlService<B: QueryBackend> {
     backend: Arc<B>,
     proxy: BallistaFlightProxyService,
     auth: Arc<dyn Authenticator>,
+    metrics: Arc<dyn FlightSqlMetrics>,
     store: Arc<SessionStore>,
     direct_fetch: bool,
     /// Starts the task that expires idle sessions. It is started on the first
@@ -119,6 +123,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
             backend,
             proxy,
             auth: Arc::new(AnonymousAuthenticator),
+            metrics: Arc::new(NoopMetrics),
             store: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
             direct_fetch: false,
             reaper: Once::new(),
@@ -132,7 +137,9 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
     fn ensure_reaper(&self) {
         self.reaper.call_once(|| {
             let backend = self.backend.clone();
+            let metrics = self.metrics.clone();
             self.store.spawn_reaper(REAP_INTERVAL, move |session_id| {
+                metrics.session_closed();
                 let backend = backend.clone();
                 async move {
                     if let Err(e) = backend.close_session(&session_id).await {
@@ -149,6 +156,12 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
     /// unauthenticated clients share a single session.
     pub fn with_authenticator(mut self, auth: Arc<dyn Authenticator>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Installs a receiver for metrics. Call it before serving requests.
+    pub fn with_metrics(mut self, metrics: Arc<dyn FlightSqlMetrics>) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -189,15 +202,28 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
         self.ensure_reaper();
         match bearer_token(metadata) {
             Some(token) => self.store.session(&token).ok_or_else(|| {
-                Status::unauthenticated(
+                self.reject_session(
+                    SessionRejection::Unknown,
                     "unknown or expired session token; re-run the Flight handshake",
                 )
             }),
             None if self.auth.allows_anonymous() => Ok(ANONYMOUS_SESSION.to_string()),
-            None => Err(Status::unauthenticated(
+            None => Err(self.reject_session(
+                SessionRejection::Missing,
                 "missing bearer token; authenticate with the Flight handshake first",
             )),
         }
+    }
+
+    fn reject_session(&self, reason: SessionRejection, message: &str) -> Status {
+        let status = Status::unauthenticated(message);
+        log_failure("request", None, &status);
+        self.metrics.session_rejected(reason);
+        status
+    }
+
+    fn start_query(&self, session_id: &str, direct: bool) -> QueryGuard {
+        QueryGuard::new(self.metrics.clone(), session_id, direct)
     }
 
     /// Returns the context for `session_id`, building it on first use.
@@ -228,7 +254,10 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
         &self,
         metadata: &MetadataMap,
     ) -> Result<Arc<SessionContext>, Status> {
-        self.open_session(&self.session_id(metadata)?).await
+        let session_id = self.session_id(metadata)?;
+        self.open_session(&session_id)
+            .await
+            .inspect_err(|e| log_failure("request", Some(&session_id), e))
     }
 
     /// Plans `sql` against the session's catalog.
@@ -239,7 +268,8 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
             .map_err(|e| Status::invalid_argument(format!("failed to plan query: {e}")))
     }
 
-    /// Runs a planned statement and describes where to collect its results.
+    /// Runs a planned statement and describes where to collect its results,
+    /// along with the id of the job that produced them, if there was one.
     async fn flight_info_for(
         &self,
         session_id: &str,
@@ -248,7 +278,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
         plan: LogicalPlan,
         descriptor: FlightDescriptor,
         job_name: &str,
-    ) -> Result<FlightInfo, Status> {
+    ) -> Result<(FlightInfo, Option<String>), Status> {
         match disposition(&plan)? {
             Disposition::Unsupported(reason) => {
                 return Err(Status::unimplemented(reason));
@@ -268,7 +298,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
 
                 let endpoint = Self::endpoint(StatementHandle::Local(handle));
                 return build_flight_info(&schema, vec![endpoint], descriptor)
-                    .map(|info| info.with_total_records(rows));
+                    .map(|info| (info.with_total_records(rows), None));
             }
             Disposition::Distribute => {}
         }
@@ -292,7 +322,8 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
                 &result.schema,
                 vec![Self::endpoint(handle)],
                 descriptor,
-            );
+            )
+            .map(|info| (info, Some(result.job_id)));
         }
 
         let total_records = total(&result.partitions, |stats| stats.num_rows);
@@ -322,9 +353,34 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
         );
 
         build_flight_info(&result.schema, endpoints, descriptor).map(|info| {
-            info.with_total_records(total_records)
-                .with_total_bytes(total_bytes)
+            let info = info
+                .with_total_records(total_records)
+                .with_total_bytes(total_bytes);
+            (info, Some(result.job_id))
         })
+    }
+
+    async fn run_update(&self, session_id: &str, sql: &str) -> Result<i64, Status> {
+        let ctx = self.open_session(session_id).await?;
+        let plan = Self::plan(&ctx, sql).await?;
+
+        match disposition(&plan)? {
+            Disposition::RunOnScheduler => {}
+            Disposition::Unsupported(reason) => {
+                return Err(Status::unimplemented(reason));
+            }
+            Disposition::Distribute => {
+                return Err(Status::unimplemented(
+                    "Ballista Flight SQL supports DDL and session statements on this \
+                     path; the distributed write path is not implemented",
+                ));
+            }
+        }
+
+        execute_locally(&ctx, plan).await?;
+        // Only DDL and session statements reach here, and neither reports an
+        // affected-row count.
+        Ok(0)
     }
 
     /// Builds the endpoint a client redeems for one slice of the result.
@@ -635,7 +691,11 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         Status,
     > {
         self.ensure_reaper();
-        let identity = self.auth.authenticate(request.metadata()).await?;
+        let identity = self
+            .auth
+            .authenticate(request.metadata())
+            .await
+            .inspect_err(|e| log_failure("handshake", None, e))?;
 
         let token = Uuid::new_v4().to_string();
         let session_id = format!("flight-sql-{}", Uuid::new_v4());
@@ -643,6 +703,7 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         // The session's context is built on first use rather than here, so a
         // client that only handshakes costs a map entry, not a whole session.
         self.store.insert_session(token.clone(), session_id.clone());
+        self.metrics.session_opened();
 
         log::debug!(
             "flight-sql: handshake for {:?} bound to session {session_id}",
@@ -682,7 +743,10 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<Ticket>,
         _message: Any,
     ) -> Result<Response<DoGetStream>, Status> {
-        self.proxy.do_get(request).await
+        self.proxy
+            .do_get(request)
+            .await
+            .inspect_err(|e| log_failure("partition fetch", None, e))
     }
 
     async fn get_flight_info_statement(
@@ -691,21 +755,25 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         let session_id = self.session_id(request.metadata())?;
-        let ctx = self.open_session(&session_id).await?;
-        let plan = Self::plan(&ctx, &query.query).await?;
         let direct = self.wants_direct_fetch(request.metadata());
         let descriptor = request.into_inner();
 
-        self.flight_info_for(
-            &session_id,
-            direct,
-            ctx,
-            plan,
-            descriptor,
-            &job_name(&query.query),
-        )
-        .await
-        .map(Response::new)
+        let guard = self.start_query(&session_id, direct);
+        let result = async {
+            let ctx = self.open_session(&session_id).await?;
+            let plan = Self::plan(&ctx, &query.query).await?;
+            self.flight_info_for(
+                &session_id,
+                direct,
+                ctx,
+                plan,
+                descriptor,
+                &job_name(&query.query),
+            )
+            .await
+        }
+        .await;
+        finish_query(guard, result)
     }
 
     async fn get_flight_info_prepared_statement(
@@ -714,25 +782,29 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         let session_id = self.session_id(request.metadata())?;
-        let handle = prepared_handle(&query.prepared_statement_handle)?;
-        let prepared = self.store.prepared(&handle, &session_id).ok_or_else(|| {
-            Status::not_found("unknown or expired prepared statement handle")
-        })?;
-
-        let ctx = self.open_session(&session_id).await?;
         let direct = self.wants_direct_fetch(request.metadata());
         let descriptor = request.into_inner();
 
-        self.flight_info_for(
-            &session_id,
-            direct,
-            ctx,
-            prepared.plan,
-            descriptor,
-            "flight-sql prepared",
-        )
-        .await
-        .map(Response::new)
+        let guard = self.start_query(&session_id, direct);
+        let result = async {
+            let handle = prepared_handle(&query.prepared_statement_handle)?;
+            let prepared =
+                self.store.prepared(&handle, &session_id).ok_or_else(|| {
+                    Status::not_found("unknown or expired prepared statement handle")
+                })?;
+            let ctx = self.open_session(&session_id).await?;
+            self.flight_info_for(
+                &session_id,
+                direct,
+                ctx,
+                prepared.plan,
+                descriptor,
+                "flight-sql prepared",
+            )
+            .await
+        }
+        .await;
+        finish_query(guard, result)
     }
 
     async fn get_flight_info_catalogs(
@@ -801,8 +873,10 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<Ticket>,
     ) -> Result<Response<DoGetStream>, Status> {
         let session_id = self.session_id(request.metadata())?;
-        let handle =
-            StatementHandle::decode(&ticket.statement_handle).map_err(invalid_ticket)?;
+        let log_failed = |e: &Status| log_failure("result fetch", Some(&session_id), e);
+        let handle = StatementHandle::decode(&ticket.statement_handle)
+            .map_err(invalid_ticket)
+            .inspect_err(log_failed)?;
 
         match handle {
             StatementHandle::Partition(action) => {
@@ -818,20 +892,23 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
                         ticket: action.into(),
                     }))
                     .await
+                    .inspect_err(log_failed)
             }
             StatementHandle::Local(handle) => {
-                let result =
-                    self.store
-                        .take_result(&handle, &session_id)
-                        .ok_or_else(|| {
-                            Status::not_found("result already consumed or expired")
-                        })?;
+                let result = self
+                    .store
+                    .take_result(&handle, &session_id)
+                    .ok_or_else(|| {
+                        Status::not_found("result already consumed or expired")
+                    })
+                    .inspect_err(log_failed)?;
                 Ok(batch_response(result.schema, result.batches))
             }
             StatementHandle::Pipelined { schema, actions } => {
                 let schema = Arc::new(
                     Schema::try_from(IpcMessage(schema.into()))
-                        .map_err(invalid_ticket)?,
+                        .map_err(invalid_ticket)
+                        .inspect_err(log_failed)?,
                 );
                 // Open every partition before reading any: the job cannot
                 // finish one partition until the others are being read.
@@ -841,7 +918,8 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
                             ticket: action.into(),
                         }))
                     }))
-                    .await?;
+                    .await
+                    .inspect_err(log_failed)?;
                 let batches = futures::stream::select_all(partitions.into_iter().map(
                     |partition| {
                         FlightRecordBatchStream::new_from_flight_data(
@@ -867,7 +945,9 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<Ticket>,
     ) -> Result<Response<DoGetStream>, Status> {
         let ctx = self.context(request.metadata()).await?;
-        Ok(one_batch_response(metadata::catalogs(&ctx, query)?))
+        metadata::catalogs(&ctx, query)
+            .map(one_batch_response)
+            .inspect_err(|e| log_failure("metadata request", None, e))
     }
 
     async fn do_get_schemas(
@@ -876,7 +956,9 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<Ticket>,
     ) -> Result<Response<DoGetStream>, Status> {
         let ctx = self.context(request.metadata()).await?;
-        Ok(one_batch_response(metadata::db_schemas(&ctx, query)?))
+        metadata::db_schemas(&ctx, query)
+            .map(one_batch_response)
+            .inspect_err(|e| log_failure("metadata request", None, e))
     }
 
     async fn do_get_tables(
@@ -885,7 +967,10 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<Ticket>,
     ) -> Result<Response<DoGetStream>, Status> {
         let ctx = self.context(request.metadata()).await?;
-        Ok(one_batch_response(metadata::tables(&ctx, query).await?))
+        metadata::tables(&ctx, query)
+            .await
+            .map(one_batch_response)
+            .inspect_err(|e| log_failure("metadata request", None, e))
     }
 
     async fn do_get_table_types(
@@ -928,26 +1013,14 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         ticket: CommandStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let ctx = self.context(request.metadata()).await?;
-        let plan = Self::plan(&ctx, &ticket.query).await?;
-
-        match disposition(&plan)? {
-            Disposition::RunOnScheduler => {}
-            Disposition::Unsupported(reason) => {
-                return Err(Status::unimplemented(reason));
-            }
-            Disposition::Distribute => {
-                return Err(Status::unimplemented(
-                    "Ballista Flight SQL supports DDL and session statements on this \
-                     path; the distributed write path is not implemented",
-                ));
-            }
+        let session_id = self.session_id(request.metadata())?;
+        let guard = self.start_query(&session_id, false);
+        let result = self.run_update(&session_id, &ticket.query).await;
+        match &result {
+            Ok(_) => guard.succeeded(None, None, None),
+            Err(status) => guard.failed(status),
         }
-
-        execute_locally(&ctx, plan).await?;
-        // Only DDL and session statements reach here, and neither reports an
-        // affected-row count.
-        Ok(0)
+        result
     }
 
     async fn do_action_create_prepared_statement(
@@ -956,8 +1029,12 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         request: Request<Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
         let session_id = self.session_id(request.metadata())?;
-        let ctx = self.open_session(&session_id).await?;
-        let plan = Self::plan(&ctx, &query.query).await?;
+        let plan = async {
+            let ctx = self.open_session(&session_id).await?;
+            Self::plan(&ctx, &query.query).await
+        }
+        .await
+        .inspect_err(|e| log_failure("prepare", Some(&session_id), e))?;
         let schema = plan.schema().as_arrow().clone();
 
         let handle = Uuid::new_v4().to_string();
@@ -987,6 +1064,26 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {
         // The frontend serves a fixed capability set built at construction, so
         // there is nothing to register at runtime.
+    }
+}
+
+fn finish_query(
+    guard: QueryGuard,
+    result: Result<(FlightInfo, Option<String>), Status>,
+) -> Result<Response<FlightInfo>, Status> {
+    match result {
+        Ok((info, job_id)) => {
+            guard.succeeded(
+                job_id.as_deref(),
+                u64::try_from(info.total_records).ok(),
+                u64::try_from(info.total_bytes).ok(),
+            );
+            Ok(Response::new(info))
+        }
+        Err(status) => {
+            guard.failed(&status);
+            Err(status)
+        }
     }
 }
 
