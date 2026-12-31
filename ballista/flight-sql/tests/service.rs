@@ -630,6 +630,33 @@ async fn statements_that_cannot_be_distributed_are_refused() {
 }
 
 #[tokio::test]
+async fn copy_runs_on_the_cluster_once_allowed() {
+    let backend = Arc::new(StubBackend::default());
+    register_table(&backend, ANONYMOUS_SESSION).await;
+    let service = make_service(backend.clone()).with_copy(true);
+
+    service
+        .get_flight_info_statement(
+            statement("COPY people TO 'people.csv' STORED AS CSV"),
+            descriptor(),
+        )
+        .await
+        .expect("COPY is allowed");
+    let err = expect_err(
+        service
+            .get_flight_info_statement(
+                statement("INSERT INTO people VALUES (1, 'x')"),
+                descriptor(),
+            )
+            .await,
+        "INSERT is still refused",
+    );
+
+    assert_eq!(backend.executed.get(JOB_ID).map(|n| *n), Some(1));
+    assert_eq!(err.code(), Code::Unimplemented);
+}
+
+#[tokio::test]
 async fn queries_mixing_information_schema_with_other_tables_are_refused() {
     let backend = Arc::new(StubBackend::default());
     let ctx = Arc::new(SessionContext::new_with_config(

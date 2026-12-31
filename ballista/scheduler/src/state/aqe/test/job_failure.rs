@@ -24,8 +24,10 @@ use crate::state::aqe::test::{mock_batch, mock_context};
 use crate::state::execution_graph::ExecutionGraph;
 use crate::state::execution_stage::ExecutionStage;
 use crate::test_utils::{
-    fetch_partition_failure, join_aggregate_sort_logical_plan, mock_executor,
+    WRITE_NOT_RETRIED, assert_failed_write_fails_the_job, fetch_partition_failure,
+    interrupted_write_failures, join_aggregate_sort_logical_plan, mock_executor,
     mock_failed_task, revive_graph_and_complete_next_stage_with_executor,
+    run_up_to_the_write, write_logical_plan,
 };
 use ballista_core::error::Result;
 use ballista_core::serde::protobuf::{
@@ -336,5 +338,43 @@ async fn test_replan_cancelled_stage_is_retired_and_late_task_discarded() -> Res
         .update_task_status(&executor, vec![late], 4, 4)
         .expect("late task status from a replan-cancelled stage must be discarded");
 
+    Ok(())
+}
+
+async fn write_with_map_output_on_source() -> AdaptiveExecutionGraph {
+    let ctx = SessionContext::new_with_config(mock_context().copied_config());
+    let mut graph = AdaptiveExecutionGraph::try_new(
+        "localhost:50050",
+        &"job".into(),
+        "",
+        &ctx,
+        &write_logical_plan(),
+        0,
+        SchedulerExtensions::default(),
+    )
+    .await
+    .unwrap();
+    run_up_to_the_write(&mut graph).unwrap();
+    graph
+}
+
+#[tokio::test]
+async fn a_failed_write_fails_the_job() -> Result<()> {
+    for failure in interrupted_write_failures() {
+        let mut graph = write_with_map_output_on_source().await;
+
+        assert_failed_write_fails_the_job(&mut graph, failure)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_the_writer_fails_the_rollback() -> Result<()> {
+    let mut graph = write_with_map_output_on_source().await;
+    graph.pop_next_task("writer")?.unwrap();
+
+    let err = graph.reset_stages_on_lost_executor("writer").unwrap_err();
+
+    assert!(err.to_string().contains(WRITE_NOT_RETRIED), "{err}");
     Ok(())
 }
