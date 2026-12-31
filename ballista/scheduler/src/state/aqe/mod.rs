@@ -27,7 +27,7 @@ use crate::state::execution_graph::{
     StageOutput,
 };
 use crate::state::execution_stage::{
-    RunningStage, external_fetch_failures, external_inputs,
+    RunningStage, external_fetch_failures, external_inputs, write_not_retried,
 };
 use crate::state::task_manager::UpdatedStages;
 use ballista_core::JobId;
@@ -750,6 +750,7 @@ impl AdaptiveExecutionGraph {
         let mut rollback_running_stages = HashSet::new();
         let mut resubmit_successful_stages = HashSet::new();
 
+        let mut started_writes: HashSet<usize> = HashSet::new();
         let mut empty_inputs: HashMap<usize, StageOutput> = HashMap::new();
         // check the unresolved, resolved and running stages
         self.stages
@@ -763,6 +764,9 @@ impl AdaptiveExecutionGraph {
                         &mut stage.inputs
                     }
                     ExecutionStage::Running(stage) => {
+                        if stage.write_started() {
+                            started_writes.insert(*stage_id);
+                        }
                         let reset = stage.reset_tasks(executor_id);
                         if reset > 0 {
                             warn!(
@@ -812,6 +816,13 @@ impl AdaptiveExecutionGraph {
                     }
                 }
             });
+
+        if let Some(stage_id) = started_writes.iter().find(|stage_id| {
+            reset_running_stage.contains(stage_id)
+                || rollback_running_stages.contains(stage_id)
+        }) {
+            return Err(BallistaError::General(write_not_retried(*stage_id)));
+        }
 
         for stage_id in &reset_running_stage {
             self.planner
@@ -1067,6 +1078,13 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
                         // handle task failure
                         //
                         if let Some(task_status::Status::Failed(failed_task)) = status {
+                            if let Some(error_msg) =
+                                running_stage.failed_write(&failed_task)
+                            {
+                                error!("{error_msg}");
+                                failed_stages.insert(stage_id, error_msg);
+                                continue;
+                            }
                             let failed_reason = failed_task.failed_reason;
 
                             match failed_reason {

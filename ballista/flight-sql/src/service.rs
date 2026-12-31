@@ -104,6 +104,7 @@ pub struct BallistaFlightSqlService<B: QueryBackend> {
     metrics: Arc<dyn FlightSqlMetrics>,
     store: Arc<SessionStore>,
     direct_fetch: bool,
+    allow_copy: bool,
     /// Starts the task that expires idle sessions. It is started on the first
     /// request rather than in [`new`](Self::new), so the service can be built
     /// outside a Tokio runtime.
@@ -126,6 +127,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
             metrics: Arc::new(NoopMetrics),
             store: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
             direct_fetch: false,
+            allow_copy: false,
             reaper: Once::new(),
             sql_info: metadata::sql_info(),
             xdbc_info: metadata::xdbc_type_info(),
@@ -174,6 +176,14 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
     /// Lets clients that send [`RESULT_FETCH_HEADER`] fetch from executors.
     pub fn with_direct_fetch(mut self, enable: bool) -> Self {
         self.direct_fetch = enable;
+        self
+    }
+
+    /// Lets clients run `COPY ... TO`, which is refused by default.
+    ///
+    /// Executors write the files, and a failed `COPY` can leave some behind.
+    pub fn with_copy(mut self, enable: bool) -> Self {
+        self.allow_copy = enable;
         self
     }
 
@@ -279,7 +289,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
         descriptor: FlightDescriptor,
         job_name: &str,
     ) -> Result<(FlightInfo, Option<String>), Status> {
-        match disposition(&plan)? {
+        match disposition(&plan, self.allow_copy)? {
             Disposition::Unsupported(reason) => {
                 return Err(Status::unimplemented(reason));
             }
@@ -364,7 +374,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
         let ctx = self.open_session(session_id).await?;
         let plan = Self::plan(&ctx, sql).await?;
 
-        match disposition(&plan)? {
+        match disposition(&plan, self.allow_copy)? {
             Disposition::RunOnScheduler => {}
             Disposition::Unsupported(reason) => {
                 return Err(Status::unimplemented(reason));
@@ -431,8 +441,8 @@ enum Disposition {
 /// DDL runs on the scheduler, so a caller that asked "is this DDL?" before
 /// asking "is this supported?" would silently execute its query on one node.
 /// Returning a single verdict makes that ordering impossible to get wrong.
-fn disposition(plan: &LogicalPlan) -> Result<Disposition, Status> {
-    if let Some(reason) = refusal(plan) {
+fn disposition(plan: &LogicalPlan, allow_copy: bool) -> Result<Disposition, Status> {
+    if let Some(reason) = refusal(plan, allow_copy) {
         return Ok(Disposition::Unsupported(reason));
     }
 
@@ -458,7 +468,7 @@ fn disposition(plan: &LogicalPlan) -> Result<Disposition, Status> {
 /// Finds a statement the frontend refuses anywhere in `plan`, subqueries
 /// included, so that wrapping one (`EXPLAIN ANALYZE INSERT ...`) does not get
 /// it past the check.
-fn refusal(plan: &LogicalPlan) -> Option<&'static str> {
+fn refusal(plan: &LogicalPlan, allow_copy: bool) -> Option<&'static str> {
     let mut reason = None;
     let _ = plan.apply_with_subqueries(|node| {
         reason = match node {
@@ -466,7 +476,7 @@ fn refusal(plan: &LogicalPlan) -> Option<&'static str> {
                 "Ballista Flight SQL does not support INSERT/UPDATE/DELETE; \
                  the distributed write path is not implemented",
             ),
-            LogicalPlan::Copy(_) => Some(
+            LogicalPlan::Copy(_) if !allow_copy => Some(
                 "Ballista Flight SQL does not support COPY; \
                  the distributed write path is not implemented",
             ),
@@ -1137,7 +1147,11 @@ mod test {
             "SELECT table_name FROM information_schema.tables",
         ] {
             let plan = ctx.state().create_logical_plan(sql).await?;
-            assert_eq!(disposition(&plan)?, Disposition::RunOnScheduler, "{sql}");
+            assert_eq!(
+                disposition(&plan, false)?,
+                Disposition::RunOnScheduler,
+                "{sql}"
+            );
         }
         Ok(())
     }
@@ -1147,7 +1161,7 @@ mod test {
         let ctx = context_with_table().await?;
 
         let plan = ctx.state().create_logical_plan("SELECT c0 FROM tt").await?;
-        assert_eq!(disposition(&plan)?, Disposition::Distribute);
+        assert_eq!(disposition(&plan, false)?, Disposition::Distribute);
         Ok(())
     }
 

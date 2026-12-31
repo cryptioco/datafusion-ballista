@@ -311,6 +311,9 @@ These are known gaps, tracked in [#2298]:
   `EXECUTE`, which would otherwise run their query on the scheduler rather
   than the cluster; use a Flight SQL prepared statement instead of `EXECUTE`.
   Other DDL is supported, including `CREATE EXTERNAL TABLE` and `CREATE VIEW`.
+  A scheduler that embeds the service can allow `COPY` with `with_copy(true)`.
+  An interrupted write fails the job instead of being retried, and can leave
+  files behind, so clear the target before running it again.
 - **No transactions or savepoints.**
 - **No Substrait.** `CommandStatementSubstraitPlan` is not implemented, even
   when the scheduler's `substrait` feature is enabled.

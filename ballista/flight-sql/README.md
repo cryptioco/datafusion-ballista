@@ -55,7 +55,8 @@ pluggable authentication.
 
 Not implemented: bound parameters, `PollFlightInfo` (so `GetFlightInfo` blocks
 until the query finishes), query cancellation, transactions, Substrait, and the
-distributed write path (`INSERT`/`UPDATE`/`DELETE`/`COPY`).
+distributed write path (`INSERT`/`UPDATE`/`DELETE`). `COPY` is refused unless the
+service is built with `with_copy(true)`.
 
 ## Security
 

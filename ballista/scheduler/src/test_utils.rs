@@ -34,9 +34,9 @@ use crate::state::task_manager::TaskLauncher;
 
 use ballista_core::serde::protobuf::job_status::Status;
 use ballista_core::serde::protobuf::{
-    ExecutionError, ExecutorRegistration, FailedTask, FetchPartitionError, JobStatus,
-    MultiTaskDefinition, ShuffleWritePartition, SuccessfulTask, TaskId, TaskStatus,
-    failed_task, task_status,
+    ExecutionError, ExecutorRegistration, FailedTask, FetchPartitionError, IoError,
+    JobStatus, MultiTaskDefinition, ShuffleWritePartition, SuccessfulTask, TaskId,
+    TaskKilled, TaskStatus, failed_task, task_status,
 };
 use ballista_core::serde::scheduler::{
     ExecutorData, ExecutorMetadata, ExecutorOperatingSystemSpecification,
@@ -46,11 +46,13 @@ use ballista_core::serde::{BallistaCodec, protobuf};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::DataFusionError;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::datasource::file_format::format_as_file_type;
+use datafusion::datasource::file_format::parquet::ParquetFormatFactory;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::execution::TaskContext;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::functions_aggregate::{count::count, sum::sum};
-use datafusion::logical_expr::{Expr, LogicalPlan, SortExpr};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SortExpr};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::{
@@ -322,6 +324,71 @@ pub fn execution_failure(error: &str) -> FailedTask {
         count_to_failures: false,
         failed_reason: Some(failed_task::FailedReason::ExecutionError(ExecutionError {})),
     }
+}
+
+/// An I/O failure, which is retried and counts towards the failure limit.
+pub fn io_failure() -> FailedTask {
+    FailedTask {
+        error: "io error".to_owned(),
+        retryable: true,
+        count_to_failures: true,
+        failed_reason: Some(failed_task::FailedReason::IoError(IoError {})),
+    }
+}
+
+/// Failures that are retried, unless the task was writing files.
+pub fn interrupted_write_failures() -> Vec<FailedTask> {
+    let killed = FailedTask {
+        error: "killed".to_owned(),
+        retryable: true,
+        count_to_failures: false,
+        failed_reason: Some(failed_task::FailedReason::TaskKilled(TaskKilled {})),
+    };
+    vec![
+        fetch_partition_failure("source", 1, 0),
+        io_failure(),
+        killed,
+    ]
+}
+
+/// Part of the message of a job that failed because its write was interrupted.
+pub const WRITE_NOT_RETRIED: &str = "was interrupted while writing files";
+
+/// Completes the stages before the write on executor "source".
+pub fn run_up_to_the_write(graph: &mut dyn ExecutionGraph) -> Result<()> {
+    let source = mock_executor("source".to_owned());
+    loop {
+        graph.revive();
+        if graph.stages().values().any(|stage| {
+            matches!(stage, ExecutionStage::Running(stage) if stage.writes_files())
+        }) {
+            return Ok(());
+        }
+        revive_graph_and_complete_next_stage_with_executor(graph, &source)?;
+    }
+}
+
+/// Fails the next task of `graph`, a write, and asserts the job fails with it.
+pub fn assert_failed_write_fails_the_job(
+    graph: &mut dyn ExecutionGraph,
+    failure: FailedTask,
+) -> Result<()> {
+    let executor = mock_executor("writer".to_owned());
+    let task = graph.pop_next_task(&executor.id)?.unwrap();
+    let status = mock_failed_task(task, failure);
+
+    let events = graph.update_task_status(&executor, vec![status], 4, 4)?;
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::JobRunningFailed { fail_message, .. }
+                if fail_message.contains(WRITE_NOT_RETRIED)
+        )),
+        "{events:?}"
+    );
+    assert_eq!(graph.available_tasks(), 0);
+    Ok(())
 }
 
 /// A failure to fetch partition `map_partition_id` of stage `map_stage_id`
@@ -1309,6 +1376,31 @@ pub async fn test_aggregation_plan_with_config(
         &aggregation_logical_plan(2),
         job_id,
         session_config,
+    )
+    .await
+}
+
+/// An aggregation whose result is written to Parquet files.
+pub fn write_logical_plan() -> LogicalPlan {
+    LogicalPlanBuilder::copy_to(
+        aggregation_logical_plan(2),
+        "file:///tmp/ballista-write/".to_owned(),
+        format_as_file_type(Arc::new(ParquetFormatFactory::new())),
+        HashMap::new(),
+        vec![],
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+}
+
+/// Creates a test execution graph that writes an aggregation to files.
+pub async fn test_write_plan() -> StaticExecutionGraph {
+    graph_from_logical(
+        &test_session(2),
+        &write_logical_plan(),
+        &"job".into(),
+        Arc::new(SessionConfig::new_with_ballista()),
     )
     .await
 }

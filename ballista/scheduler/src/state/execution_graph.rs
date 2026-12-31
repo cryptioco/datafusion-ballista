@@ -59,7 +59,7 @@ pub(crate) use crate::state::execution_stage::{
 };
 use crate::state::execution_stage::{
     RunningStage, external_fetch_failures, external_inputs, external_reader_partitions,
-    fold_external_locations, reads_external_data_on,
+    fold_external_locations, reads_external_data_on, write_not_retried,
 };
 use crate::state::pipelined_graph::PipelinedExecutionGraph;
 use crate::state::task_manager::UpdatedStages;
@@ -669,6 +669,7 @@ impl StaticExecutionGraph {
         let mut rollback_running_stages = HashSet::new();
         let mut resubmit_successful_stages = HashSet::new();
 
+        let mut started_writes: HashSet<usize> = HashSet::new();
         let mut empty_inputs: HashMap<usize, StageOutput> = HashMap::new();
         // check the unresolved, resolved and running stages
         self.stages
@@ -682,6 +683,9 @@ impl StaticExecutionGraph {
                         &mut stage.inputs
                     }
                     ExecutionStage::Running(stage) => {
+                        if stage.write_started() {
+                            started_writes.insert(*stage_id);
+                        }
                         let reset = stage.reset_tasks(executor_id);
                         if reset > 0 {
                             warn!(
@@ -731,6 +735,13 @@ impl StaticExecutionGraph {
                     }
                 }
             });
+
+        if let Some(stage_id) = started_writes.iter().find(|stage_id| {
+            reset_running_stage.contains(stage_id)
+                || rollback_running_stages.contains(stage_id)
+        }) {
+            return Err(BallistaError::General(write_not_retried(*stage_id)));
+        }
 
         // check and reset the successful stages
         if !resubmit_inputs.is_empty() {
@@ -995,6 +1006,17 @@ impl ExecutionGraph for StaticExecutionGraph {
                         } = task_status;
 
                         if let Some(task_status::Status::Failed(failed_task)) = status {
+                            if let Some(error_msg) =
+                                running_stage.failed_write(&failed_task)
+                            {
+                                error!("{error_msg}");
+                                record_stage_failure(
+                                    &mut failed_stages,
+                                    stage_id,
+                                    error_msg,
+                                );
+                                continue;
+                            }
                             let failed_reason = failed_task.failed_reason;
 
                             match failed_reason {
@@ -2193,12 +2215,14 @@ mod test {
     use crate::state::execution_stage::ExecutionStage;
     use crate::state::execution_stage::StageOutput;
     use crate::test_utils::{
-        aggregation_logical_plan, drain_tasks, execution_failure, fail_plan_rewrites,
-        fetch_partition_failure, graph_from_physical, mock_completed_task, mock_executor,
-        mock_failed_task, revive_graph_and_complete_next_stage,
-        revive_graph_and_complete_next_stage_with_executor, test_aggregation_plan,
-        test_coalesce_plan, test_join_plan, test_two_aggregations_plan,
-        test_union_all_plan, test_union_plan,
+        WRITE_NOT_RETRIED, aggregation_logical_plan, assert_failed_write_fails_the_job,
+        drain_tasks, execution_failure, fail_plan_rewrites, fetch_partition_failure,
+        graph_from_physical, interrupted_write_failures, io_failure, mock_completed_task,
+        mock_executor, mock_failed_task, revive_graph_and_complete_next_stage,
+        revive_graph_and_complete_next_stage_with_executor, run_up_to_the_write,
+        test_aggregation_plan, test_coalesce_plan, test_join_plan,
+        test_two_aggregations_plan, test_union_all_plan, test_union_plan,
+        test_write_plan,
     };
     use ballista_core::JobId;
     use ballista_core::execution_plans::ShuffleReaderExec;
@@ -2650,6 +2674,48 @@ mod test {
         drain_tasks(&mut agg_graph)?;
         assert!(agg_graph.is_successful(), "Failed to complete agg plan");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_fails_the_job() -> Result<()> {
+        for failure in interrupted_write_failures() {
+            let mut graph = test_write_plan().await;
+            run_up_to_the_write(&mut graph)?;
+
+            assert_failed_write_fails_the_job(&mut graph, failure)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn losing_an_executor_mid_write_fails_the_rollback() -> Result<()> {
+        for lost in ["source", "writer"] {
+            let mut graph = test_write_plan().await;
+            run_up_to_the_write(&mut graph)?;
+            graph.pop_next_task("writer")?.unwrap();
+
+            let err = graph.reset_stages_on_lost_executor(lost).unwrap_err();
+
+            assert!(err.to_string().contains(WRITE_NOT_RETRIED), "{lost}: {err}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stages_before_a_write_are_still_retried() -> Result<()> {
+        let source = mock_executor("source".to_owned());
+        let mut graph = test_write_plan().await;
+        graph.revive();
+        let task = graph.pop_next_task(&source.id)?.unwrap();
+        let status = mock_failed_task(task, io_failure());
+        graph.update_task_status(&source, vec![status], 4, 4)?;
+        run_up_to_the_write(&mut graph)?;
+
+        graph.reset_stages_on_lost_executor(&source.id)?;
+
+        drain_tasks(&mut graph)?;
+        assert!(graph.is_successful());
         Ok(())
     }
 

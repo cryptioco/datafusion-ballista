@@ -19,6 +19,7 @@ use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{ColumnStatistics, DataFusionError};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
@@ -34,7 +35,7 @@ use datafusion::prelude::SessionConfig;
 use log::{debug, warn};
 use std::fmt::Display;
 
-use crate::cache::is_external_stage_id;
+use crate::cache::{CACHE_DATA_LOST, is_external_stage_id};
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
     PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleReaderExec,
@@ -685,6 +686,13 @@ impl MergedSketch {
     }
 }
 
+pub(crate) fn write_not_retried(stage_id: usize) -> String {
+    format!(
+        "stage {stage_id} was interrupted while writing files and is not retried, \
+         as that could write rows twice"
+    )
+}
+
 impl RunningStage {
     /// Creates a new running stage with task tracking initialized.
     pub fn new(
@@ -888,6 +896,45 @@ impl RunningStage {
     /// — every entry in `task_infos` counts, including retries and losses.
     pub fn scheduled_tasks(&self) -> usize {
         self.task_infos.len()
+    }
+
+    pub(crate) fn writes_files(&self) -> bool {
+        self.plan
+            .exists(|node| Ok(node.is::<DataSinkExec>()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn write_started(&self) -> bool {
+        self.task_infos.iter().any(|info| {
+            matches!(
+                info.task_status,
+                task_status::Status::Running(_) | task_status::Status::Successful(_)
+            )
+        }) && self.writes_files()
+    }
+
+    pub(crate) fn failed_write(&self, failure: &FailedTask) -> Option<String> {
+        let reason = failure.failed_reason.as_ref()?;
+        if matches!(reason, FailedReason::ExecutionError(_)) || !self.writes_files() {
+            return None;
+        }
+        let mut message =
+            format!("{}: {}", write_not_retried(self.stage_id), failure.error);
+        if let FailedReason::FetchPartitionError(fetch) = reason
+            && !external_fetch_failures(
+                &self.inputs,
+                &fetch.executor_id,
+                fetch.map_stage_id as usize,
+                fetch.map_partition_id as usize,
+            )
+            .is_empty()
+        {
+            message.push_str(&format!(
+                " ({CACHE_DATA_LOST} on executor {}; retry the query)",
+                fetch.executor_id
+            ));
+        }
+        Some(message)
     }
 
     /// Returns a vector of currently running tasks in this stage: tuples of
